@@ -7,6 +7,7 @@ import '../../auth/providers/auth_provider.dart';
 import '../../main_shell/home_welcome_screen.dart';
 import '../models/mypage_summary.dart';
 import '../providers/mypage_provider.dart';
+import '../widgets/gear_management_sheet.dart';
 
 class MyPageScreen extends ConsumerWidget {
   const MyPageScreen({super.key});
@@ -57,8 +58,14 @@ class MyPageScreen extends ConsumerWidget {
       ),
       floatingActionButton: FloatingActionButton.small(
         onPressed: () {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('장비(러닝화) 관리는 2주차에 연결됩니다.')),
+          showModalBottomSheet(
+            context: context,
+            isScrollControlled: true,
+            backgroundColor: Colors.white,
+            shape: const RoundedRectangleBorder(
+              borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+            ),
+            builder: (_) => const GearManagementSheet(),
           );
         },
         backgroundColor: const Color(0xFFD6D6D6),

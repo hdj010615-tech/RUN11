@@ -1,15 +1,17 @@
 class ApiConstants {
-  // Android 에뮬레이터는 10.0.2.2, 실기기는 PC의 로컬 IP로 변경하세요.
-  static const String baseUrl = 'http://10.0.2.2:3000/api';
+  // 같은 PC에서 백엔드 서버를 실행 중일 때는 localhost:3000 사용
+  // (팀원 PC 서버에 붙을 때는 http://192.168.114.126:3000 으로 변경)
+  static const String baseUrl = 'http://192.168.114.126:3000';
+  static const String socketUrl = 'http://192.168.114.126:3000';
 
-  // Auth
-  static const String checkEmail = '/auth/check-email';
-  static const String signup = '/auth/signup';
-  static const String login = '/auth/login';
+  // Auth (백엔드 실제 API 경로 반영)
+  static const String checkEmail = '/api/auth/check-email';
+  static const String signup = '/api/auth/register';
+  static const String login = '/api/auth/login';
 
   // MyPage
-  static const String mypageSummary = '/mypage/summary';
-  static const String attendance = '/mypage/attendance';
-  static const String profileImage = '/mypage/profile-image';
-  static const String recentRuns = '/runs/recent';
+  static const String mypageSummary = '/api/mypage/summary';
+  static const String attendance = '/api/mypage/attendance';
+  static const String profileImage = '/api/mypage/profile-image';
+  static const String recentRuns = '/api/runs/recent';
 }
