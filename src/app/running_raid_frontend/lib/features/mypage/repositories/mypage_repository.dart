@@ -17,35 +17,18 @@ class MyPageRepository {
       final res = await _dio.get(ApiConstants.mypageSummary);
       return MyPageSummary.fromJson(res.data as Map<String, dynamic>);
     } on DioException {
-      // 서버 연결 전 UI 확인용 Mock 데이터
-      await Future.delayed(const Duration(milliseconds: 500));
+      // 초기/오프라인 상태: 초반 티어 및 기록 0으로 반환
+      await Future.delayed(const Duration(milliseconds: 200));
       return MyPageSummary(
         nickname: fallbackNickname,
-        soloDistanceKm: 42.5,
-        raidDistanceKm: 31.2,
-        attendanceStreak: 5,
+        soloDistanceKm: 0.0,
+        raidDistanceKm: 0.0,
+        attendanceStreak: 0,
         isCheckedInToday: false,
-        totalRaidCount: 8,
-        tier: 'SILVER II',
-        avgPace: "5'24\"",
-        recentRuns: const [
-          RunRecordItem(
-            runId: 101,
-            date: '2026-11-23 20:15',
-            distanceKm: 5.2,
-            avgPace: "5'18\"",
-            durationSeconds: 1650,
-            mode: 'TIER',
-          ),
-          RunRecordItem(
-            runId: 100,
-            date: '2026-11-21 07:40',
-            distanceKm: 3.5,
-            avgPace: "5'32\"",
-            durationSeconds: 1160,
-            mode: 'FREE',
-          ),
-        ],
+        totalRaidCount: 0,
+        tier: 'BRONZE',
+        avgPace: "--'--\"",
+        recentRuns: const <RunRecordItem>[],
       );
     }
   }
@@ -66,7 +49,7 @@ class MyPageRepository {
       final res = await _dio.post(ApiConstants.profileImage, data: formData);
       return res.data['profileImageUrl'] as String?;
     } on DioException {
-      return filePath; // Mock 환경에서는 로컬 경로 반환
+      return filePath;
     }
   }
 }

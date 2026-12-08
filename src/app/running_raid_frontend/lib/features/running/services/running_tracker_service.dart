@@ -11,6 +11,8 @@ class TrackingSnapshot {
   final double speedKmh;       // 현재 속도 (km/h)
   final int stepCount;         // 누적 걸음 수 (보)
   final int spm;               // 분당 스텝 수 (Steps Per Minute)
+  final double? latitude;      // 현재 위도
+  final double? longitude;     // 현재 경도
   final bool isCheatDetected;  // 1차 치팅 감지 여부 (REQ-RUN-03)
   final String? cheatReason;   // 치팅 판정 사유
   final bool isForegroundActive;
@@ -21,6 +23,8 @@ class TrackingSnapshot {
     this.speedKmh = 0.0,
     this.stepCount = 0,
     this.spm = 0,
+    this.latitude,
+    this.longitude,
     this.isCheatDetected = false,
     this.cheatReason,
     this.isForegroundActive = false,
@@ -43,6 +47,10 @@ class RunningTrackerService {
   DateTime? _lastTimestamp;
   int? _initialPedometerSteps;
 
+  // 기본 기준 좌표 (부산 주례/동서대 인근 fallback)
+  double? _currentLat = 35.1465;
+  double? _currentLng = 129.0072;
+
   double _totalKm = 0.0;
   int _totalSteps = 0;
   int _currentSpm = 0;
@@ -54,6 +62,8 @@ class RunningTrackerService {
 
   bool get isRunning => _isRunning;
   bool get isMockMode => _isMockMode;
+  double? get currentLatitude => _currentLat;
+  double? get currentLongitude => _currentLng;
 
   /// 1. 포그라운드 서비스 및 위치/활동 감지 권한 요청 플로우 (REQ-COM-01)
   Future<bool> requestPermissions() async {
@@ -109,6 +119,21 @@ class RunningTrackerService {
     _lastTimestamp = DateTime.now();
     _initialPedometerSteps = null;
 
+    // 시작 시 현재 위치 한 번 조회해 지도 초기 중심/마커 반영
+    if (!_isMockMode) {
+      try {
+        final currentPos = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.high,
+            timeLimit: Duration(seconds: 5),
+          ),
+        );
+        _currentLat = currentPos.latitude;
+        _currentLng = currentPos.longitude;
+        _lastPosition = currentPos;
+      } catch (_) {}
+    }
+
     _emitSnapshot(deltaKm: 0.0);
 
     if (!_isMockMode) {
@@ -139,7 +164,8 @@ class RunningTrackerService {
       );
     }
 
-    _positionSub = Geolocator.getPositionStream(locationSettings: locationSettings).listen(
+    _positionSub =
+        Geolocator.getPositionStream(locationSettings: locationSettings).listen(
       (Position pos) {
         if (_isMockMode || !_isRunning) return;
         _handleHardwarePosition(pos);
@@ -152,7 +178,8 @@ class RunningTrackerService {
         (StepCount event) {
           if (_isMockMode || !_isRunning) return;
           _initialPedometerSteps ??= event.steps;
-          final updatedTotalSteps = (event.steps - _initialPedometerSteps!).clamp(0, 999999);
+          final updatedTotalSteps =
+              (event.steps - _initialPedometerSteps!).clamp(0, 999999);
           final deltaSteps = (updatedTotalSteps - _totalSteps).clamp(0, 10000);
           _totalSteps = updatedTotalSteps;
           _segmentSteps += deltaSteps;
@@ -172,9 +199,13 @@ class RunningTrackerService {
   /// 실제 GPS 위치 수신 시 거리(deltaKm), 속도(speedKmh), 분당 스텝(spm) 산출 (REQ-COM-02)
   void _handleHardwarePosition(Position pos) {
     final now = DateTime.now();
+    _currentLat = pos.latitude;
+    _currentLng = pos.longitude;
+
     if (_lastPosition == null) {
       _lastPosition = pos;
       _lastTimestamp = now;
+      _emitSnapshot(deltaKm: 0.0);
       return;
     }
 
@@ -185,15 +216,31 @@ class RunningTrackerService {
       pos.longitude,
     );
     final deltaKm = meters / 1000.0;
-    final elapsedSec = now.difference(_lastTimestamp ?? now).inMilliseconds / 1000.0;
+    final elapsedSec =
+        now.difference(_lastTimestamp ?? now).inMilliseconds / 1000.0;
 
-    if (deltaKm <= 0.0005 || elapsedSec <= 0) return;
+    if (deltaKm <= 0.0005 || elapsedSec <= 0) {
+      _emitSnapshot(deltaKm: 0.0);
+      return;
+    }
+
+    final speedKmh = (deltaKm / (elapsedSec / 3600.0)).clamp(0.0, 150.0);
+
+    // GPS 좌표 점프(이상치) 방어: 한 번에 350m 이상 순간 이동하거나 60km/h 초과 시 무시
+    if (deltaKm > 0.35 || speedKmh > 60.0) {
+      debugPrint(
+          '비정상 GPS 점프 필터링됨: delta=${deltaKm.toStringAsFixed(2)}km, speed=${speedKmh.toStringAsFixed(1)}km/h');
+      _lastPosition = pos;
+      _lastTimestamp = now;
+      _emitSnapshot(deltaKm: 0.0);
+      return;
+    }
 
     _lastPosition = pos;
     _lastTimestamp = now;
 
-    final speedKmh = (deltaKm / (elapsedSec / 3600.0)).clamp(0.0, 150.0);
-    final calculatedSpm = elapsedSec > 0 ? ((_segmentSteps / elapsedSec) * 60).round() : 0;
+    final calculatedSpm =
+        elapsedSec > 0 ? ((_segmentSteps / elapsedSec) * 60).round() : 0;
 
     _evaluateAndEmit(
       deltaKm: deltaKm,
@@ -212,6 +259,12 @@ class RunningTrackerService {
     if (!_isRunning) return;
     final simulatedSteps = spm > 0 ? (deltaKm / 0.00085).round() : 0;
     final resolvedSpeed = speedKmh ?? (spm > 0 ? 10.2 : 54.0);
+
+    // 테스트 이동 시에도 현재 좌표가 북동쪽 방향으로 조금씩 이동하도록 갱신
+    final baseLat = _currentLat ?? 35.1465;
+    final baseLng = _currentLng ?? 129.0072;
+    _currentLat = baseLat + ((deltaKm * 0.7) / 111.0);
+    _currentLng = baseLng + ((deltaKm * 0.7) / 88.0);
 
     _segmentSteps += simulatedSteps;
     _evaluateAndEmit(
@@ -238,13 +291,16 @@ class RunningTrackerService {
     bool cheatDetected = false;
     String? cheatReason;
 
-    // REQ-RUN-03: 100m(0.10km) 이동 동안 보행 카운트가 0이거나 spm이 60 미만일 경우 이동수단 탑승 판정
-    if (_segmentDistanceKm >= 0.10) {
+    // 웹(kIsWeb)에서는 만보기 센서가 없으므로 GPS 점프 외 0보 오탐 방지
+    if (!kIsWeb && _segmentDistanceKm >= 0.10) {
       if (_segmentSteps == 0 || _currentSpm < 60) {
         cheatDetected = true;
         cheatReason =
             '이동수단 탑승 감지: ${(_segmentDistanceKm * 1000).toInt()}m 이동 구간 내 보행 $_segmentSteps보 / $_currentSpm SPM (기준: 60 SPM 이상)';
       }
+      _segmentDistanceKm = 0.0;
+      _segmentSteps = 0;
+    } else if (_segmentDistanceKm >= 0.10) {
       _segmentDistanceKm = 0.0;
       _segmentSteps = 0;
     }
@@ -269,6 +325,8 @@ class RunningTrackerService {
           speedKmh: _currentSpeedKmh,
           stepCount: _totalSteps,
           spm: _currentSpm,
+          latitude: _currentLat,
+          longitude: _currentLng,
           isCheatDetected: isCheatDetected,
           cheatReason: cheatReason,
           isForegroundActive: _isRunning && !_isMockMode,

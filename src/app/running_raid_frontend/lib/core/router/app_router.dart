@@ -7,7 +7,9 @@ import '../../features/auth/screens/signup_screen.dart';
 import '../../features/auth/screens/splash_screen.dart';
 import '../../features/main_shell/home_welcome_screen.dart';
 import '../../features/main_shell/main_tab_screen.dart';
+import '../../features/mypage/models/mypage_summary.dart';
 import '../../features/mypage/screens/mypage_screen.dart';
+import '../../features/mypage/screens/run_detail_screen.dart';
 import '../../features/raid/screens/raid_screen.dart';
 import '../../features/running/screens/running_screen.dart';
 
@@ -75,6 +77,15 @@ final appRouterProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: '/mypage',
                 builder: (_, __) => const MyPageScreen(),
+                routes: [
+                  GoRoute(
+                    path: 'run-detail',
+                    builder: (context, state) {
+                      final run = state.extra as RunRecordItem;
+                      return RunDetailScreen(run: run);
+                    },
+                  ),
+                ],
               ),
             ],
           ),

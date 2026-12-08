@@ -1,13 +1,17 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:intl/intl.dart';
 import 'package:pointer_interceptor/pointer_interceptor.dart';
 import '../auth/providers/auth_provider.dart';
 import '../mypage/providers/mypage_provider.dart';
+import '../running/services/running_tracker_service.dart';
 
 final hasShownInitialAttendanceProvider = StateProvider<bool>((ref) => false);
 
@@ -22,113 +26,145 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
   bool _autoCheckedDone = false;
   late bool _showCalendarOverlay;
   bool _isMenuOpen = false;
+  bool _hasCenteredOnce = false;
 
   late DateTime _now;
   Timer? _clockTimer;
 
   GoogleMapController? _mapController;
-  double _currentBearing = 25.0;
+  StreamSubscription<Position>? _locationSub;
+  StreamSubscription<TrackingSnapshot>? _trackerSub;
+  final RunningTrackerService _trackerService = RunningTrackerService();
 
-  // 기본 중심 좌표 (동서대학교 캠퍼스 필드)
-  static const LatLng _runnerPosition = LatLng(35.1456, 129.0072);
+  double _currentBearing = 25.0;
+  BitmapDescriptor? _raidBadgeIcon;
+  BitmapDescriptor? _runnerArrowIcon;
+
+  // 기본 중심 좌표 (초기 fallback, 실시간 위치 수신 시 갱신됨)
+  static const LatLng _fallbackRunnerPosition = LatLng(35.1456, 129.0072);
+  LatLng _runnerPosition = _fallbackRunnerPosition;
+
   // 인근 보스 레이드 타워 좌표
   static const LatLng _raidSpot = LatLng(35.1463, 129.0086);
 
   static const CameraPosition _initialCamera = CameraPosition(
-    target: _runnerPosition,
-    zoom: 18.0,
-    tilt: 60.0, // 포켓몬 GO 특유의 비스듬한 3D 필드 각도
+    target: _fallbackRunnerPosition,
+    zoom: 17.2,
+    tilt: 45.0,
     bearing: 25.0,
   );
 
-  // 포켓몬 GO 필드 스타일 JSON (웹 호환을 위해 weight 값을 정수로 설정)
-  static const String _pokemonGoStyle = '''
+  // 상점/대중교통 아이콘 숨김 + 주요 도로 화이트 + 샛길 오렌지 강조 (weight는 정수만 사용)
+  static const String _forzaWorldMapStyle = '''
   [
-    {"elementType": "labels", "stylers": [{"visibility": "off"}]},
-    {"featureType": "landscape", "elementType": "geometry.fill", "stylers": [{"color": "#95e88d"}]},
-    {"featureType": "landscape.man_made", "elementType": "geometry.fill", "stylers": [{"color": "#82db7b"}]},
-    {"featureType": "landscape.man_made", "elementType": "geometry.stroke", "stylers": [{"color": "#6bc464"}, {"weight": 2}]},
-    {"featureType": "poi.park", "elementType": "geometry.fill", "stylers": [{"color": "#74d66d"}]},
-    {"featureType": "poi.school", "elementType": "geometry.fill", "stylers": [{"color": "#8de386"}]},
-    {"featureType": "road", "elementType": "geometry.fill", "stylers": [{"color": "#e3f6ff"}]},
-    {"featureType": "road", "elementType": "geometry.stroke", "stylers": [{"color": "#5bc0eb"}, {"weight": 3}]},
-    {"featureType": "road.arterial", "elementType": "geometry.fill", "stylers": [{"color": "#ffffff"}]},
-    {"featureType": "road.arterial", "elementType": "geometry.stroke", "stylers": [{"color": "#3da9fc"}, {"weight": 3}]},
-    {"featureType": "water", "elementType": "geometry.fill", "stylers": [{"color": "#4ea8de"}]}
+    {"elementType": "labels.icon", "stylers": [{"visibility": "off"}]},
+    {"elementType": "labels.text.fill", "stylers": [{"color": "#F5F7FA"}]},
+    {"elementType": "labels.text.stroke", "stylers": [{"color": "#1B241E"}, {"weight": 3}]},
+    {"featureType": "poi", "stylers": [{"visibility": "off"}]},
+    {"featureType": "transit", "stylers": [{"visibility": "off"}]},
+    {"featureType": "road.highway", "elementType": "geometry.fill", "stylers": [{"color": "#FFFFFF"}]},
+    {"featureType": "road.highway", "elementType": "geometry.stroke", "stylers": [{"color": "#263238"}, {"weight": 2}]},
+    {"featureType": "road.arterial", "elementType": "geometry.fill", "stylers": [{"color": "#F4F6F8"}]},
+    {"featureType": "road.arterial", "elementType": "geometry.stroke", "stylers": [{"color": "#2B3630"}, {"weight": 2}]},
+    {"featureType": "road.local", "elementType": "geometry.fill", "stylers": [{"color": "#E65C2E"}]},
+    {"featureType": "road.local", "elementType": "geometry.stroke", "stylers": [{"color": "#261A14"}, {"weight": 1}]}
   ]
   ''';
 
-  // 내 러너 탐색 반경 + 보스 레이드 존 원형 오버레이
-  final Set<Circle> _circles = {
-    // 내 위치 바깥쪽 연한 탐색 레이더 링
-    Circle(
-      circleId: const CircleId('runner_radar_outer'),
-      center: _runnerPosition,
-      radius: 48,
-      fillColor: const Color(0xFF4FC3F7).withValues(alpha: 0.18),
-      strokeColor: const Color(0xFF29B6F6).withValues(alpha: 0.7),
-      strokeWidth: 2,
-    ),
-    // 내 위치 안쪽 발밑 링
-    Circle(
-      circleId: const CircleId('runner_radar_inner'),
-      center: _runnerPosition,
-      radius: 16,
-      fillColor: const Color(0xFF00E5FF).withValues(alpha: 0.35),
-      strokeColor: Colors.white,
-      strokeWidth: 2,
-    ),
-    // 보스 레이드 체육관(스팟) 구역
-    Circle(
-      circleId: const CircleId('raid_boss_zone'),
-      center: _raidSpot,
-      radius: 42,
-      fillColor: const Color(0xFFFF5252).withValues(alpha: 0.28),
-      strokeColor: const Color(0xFFFF1744),
-      strokeWidth: 2,
-    ),
-  };
-
-  // 러너 마커 & 보스 레이드 마커
-  final Set<Marker> _markers = {
-    Marker(
-      markerId: const MarkerId('my_runner_marker'),
-      position: _runnerPosition,
-      infoWindow: const InfoWindow(
-        title: '🏃 내 위치 (탐색 중)',
-        snippet: '주변 보스 레이드 구역까지 140m',
+  Set<Circle> _buildCircles() {
+    return {
+      Circle(
+        circleId: const CircleId('runner_radar_outer'),
+        center: _runnerPosition,
+        radius: 48,
+        fillColor: Colors.white.withValues(alpha: 0.10),
+        strokeColor: Colors.white.withValues(alpha: 0.75),
+        strokeWidth: 2,
       ),
-      icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
-    ),
-    Marker(
-      markerId: const MarkerId('raid_boss_tower'),
-      position: _raidSpot,
-      infoWindow: const InfoWindow(
-        title: '🔥 보스 레이드 출현!',
-        snippet: '탭하여 협동 러닝 레이드 입장',
+      Circle(
+        circleId: const CircleId('raid_boss_zone'),
+        center: _raidSpot,
+        radius: 42,
+        fillColor: const Color(0xFFE53935).withValues(alpha: 0.18),
+        strokeColor: const Color(0xFFFFB300),
+        strokeWidth: 2,
       ),
-      icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueRed),
-    ),
-  };
+    };
+  }
 
-  // 탐색 경로 가이드 라인
-  final Set<Polyline> _polylines = {
-    const Polyline(
-      polylineId: PolylineId('quest_route'),
-      color: Color(0xFFFFEA00),
-      width: 6,
-      points: [
-        _runnerPosition,
-        LatLng(35.1459, 129.0079),
-        _raidSpot,
-      ],
-    ),
-  };
+  Set<Polyline> _buildPolylines() {
+    final midPoint = LatLng(
+      (_runnerPosition.latitude + _raidSpot.latitude) / 2,
+      (_runnerPosition.longitude + _raidSpot.longitude) / 2,
+    );
+    final routePoints = [_runnerPosition, midPoint, _raidSpot];
+
+    return {
+      Polyline(
+        polylineId: const PolylineId('quest_route_border'),
+        color: const Color(0xFF1E262C),
+        width: 10,
+        jointType: JointType.round,
+        startCap: Cap.roundCap,
+        endCap: Cap.roundCap,
+        points: routePoints,
+      ),
+      Polyline(
+        polylineId: const PolylineId('quest_route_core'),
+        color: const Color(0xFFFF6D3B),
+        width: 6,
+        jointType: JointType.round,
+        startCap: Cap.roundCap,
+        endCap: Cap.roundCap,
+        points: routePoints,
+      ),
+    };
+  }
+
+  Set<Marker> _buildMarkers() {
+    final raidIcon = _raidBadgeIcon ??
+        BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueRed);
+    final arrowIcon = _runnerArrowIcon ??
+        BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure);
+
+    final distanceMeters = Geolocator.distanceBetween(
+      _runnerPosition.latitude,
+      _runnerPosition.longitude,
+      _raidSpot.latitude,
+      _raidSpot.longitude,
+    ).round();
+
+    return {
+      Marker(
+        markerId: const MarkerId('my_runner_marker'),
+        position: _runnerPosition,
+        anchor: const Offset(0.5, 0.5),
+        rotation: _currentBearing,
+        infoWindow: InfoWindow(
+          title: '🏃 내 위치 (탐색 중)',
+          snippet: '주변 보스 레이드 구역까지 ${distanceMeters}m',
+        ),
+        icon: arrowIcon,
+      ),
+      Marker(
+        markerId: const MarkerId('raid_boss_tower'),
+        position: _raidSpot,
+        anchor: const Offset(0.5, 0.5),
+        infoWindow: const InfoWindow(
+          title: '🔥 보스 레이드 스팟!',
+          snippet: '탭하여 협동 러닝 레이드 입장',
+        ),
+        icon: raidIcon,
+      ),
+    };
+  }
 
   @override
   void initState() {
     super.initState();
     _now = DateTime.now();
+    _initCustomMapMarkers();
+    _startLiveLocationTracking();
 
     final alreadyShown = ref.read(hasShownInitialAttendanceProvider);
     _showCalendarOverlay = !alreadyShown;
@@ -147,11 +183,187 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
     });
   }
 
+  Future<void> _startLiveLocationTracking() async {
+    try {
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) return;
+
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        return;
+      }
+
+      try {
+        final currentPos = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.high,
+            timeLimit: Duration(seconds: 5),
+          ),
+        );
+        _updateRunnerCoordinate(
+          LatLng(currentPos.latitude, currentPos.longitude),
+          heading: currentPos.heading,
+          moveCameraIfFirst: true,
+        );
+      } catch (_) {}
+
+      _locationSub?.cancel();
+      _locationSub = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 3,
+        ),
+      ).listen((Position pos) {
+        _updateRunnerCoordinate(
+          LatLng(pos.latitude, pos.longitude),
+          heading: pos.heading,
+          moveCameraIfFirst: true,
+        );
+      });
+
+      _trackerSub?.cancel();
+      _trackerSub = _trackerService.snapshotStream.listen((snap) {
+        if (snap.latitude != null && snap.longitude != null) {
+          _updateRunnerCoordinate(
+            LatLng(snap.latitude!, snap.longitude!),
+            moveCameraIfFirst: true,
+          );
+        }
+      });
+    } catch (_) {}
+  }
+
+  void _updateRunnerCoordinate(
+    LatLng nextPos, {
+    double? heading,
+    bool moveCameraIfFirst = false,
+  }) {
+    if (!mounted) return;
+    setState(() {
+      _runnerPosition = nextPos;
+      if (heading != null && heading >= 0) {
+        _currentBearing = heading;
+      }
+    });
+
+    if (moveCameraIfFirst && !_hasCenteredOnce && _mapController != null) {
+      _hasCenteredOnce = true;
+      _mapController!.animateCamera(
+        CameraUpdate.newCameraPosition(
+          CameraPosition(
+            target: _runnerPosition,
+            zoom: 17.2,
+            tilt: 45.0,
+            bearing: _currentBearing,
+          ),
+        ),
+      );
+    }
+  }
+
   @override
   void dispose() {
     _clockTimer?.cancel();
+    _locationSub?.cancel();
+    _trackerSub?.cancel();
+    _trackerService.dispose();
     _mapController?.dispose();
     super.dispose();
+  }
+
+  Future<void> _initCustomMapMarkers() async {
+    try {
+      const double arrowSize = 72;
+      final arrowRecorder = ui.PictureRecorder();
+      final arrowCanvas = Canvas(arrowRecorder);
+      const aCenter = Offset(arrowSize / 2, arrowSize / 2);
+
+      final arrowPath = Path()
+        ..moveTo(aCenter.dx, aCenter.dy - 22)
+        ..lineTo(aCenter.dx + 17, aCenter.dy + 16)
+        ..lineTo(aCenter.dx, aCenter.dy + 8)
+        ..lineTo(aCenter.dx - 17, aCenter.dy + 16)
+        ..close();
+
+      arrowCanvas.drawShadow(arrowPath, Colors.black, 4.0, true);
+      arrowCanvas.drawPath(
+        arrowPath,
+        Paint()
+          ..color = const Color(0xFF1A2228)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 4.0,
+      );
+      arrowCanvas.drawPath(arrowPath, Paint()..color = Colors.white);
+
+      final arrowImg = await arrowRecorder
+          .endRecording()
+          .toImage(arrowSize.toInt(), arrowSize.toInt());
+      final arrowBytes =
+          await arrowImg.toByteData(format: ui.ImageByteFormat.png);
+
+      const double badgeSize = 104;
+      final badgeRecorder = ui.PictureRecorder();
+      final badgeCanvas = Canvas(badgeRecorder);
+      const bCenter = Offset(badgeSize / 2, badgeSize / 2 - 6);
+
+      final diamond = Path()
+        ..moveTo(bCenter.dx, bCenter.dy - 24)
+        ..lineTo(bCenter.dx + 24, bCenter.dy)
+        ..lineTo(bCenter.dx, bCenter.dy + 24)
+        ..lineTo(bCenter.dx - 24, bCenter.dy)
+        ..close();
+
+      badgeCanvas.drawShadow(diamond, Colors.black, 4.0, true);
+      badgeCanvas.drawPath(
+        diamond,
+        Paint()..color = const Color(0xFFD32F2F),
+      );
+      badgeCanvas.drawPath(
+        diamond,
+        Paint()
+          ..color = Colors.white
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.8,
+      );
+
+      badgeCanvas.drawCircle(
+        bCenter,
+        7.5,
+        Paint()..color = const Color(0xFFFFCA28),
+      );
+
+      final starPaint = Paint()..color = const Color(0xFFFFCA28);
+      for (final dx in [-13.0, 0.0, 13.0]) {
+        badgeCanvas.drawCircle(
+          Offset(bCenter.dx + dx, bCenter.dy + 32),
+          3.8,
+          starPaint,
+        );
+      }
+
+      final badgeImg = await badgeRecorder
+          .endRecording()
+          .toImage(badgeSize.toInt(), badgeSize.toInt());
+      final badgeBytes =
+          await badgeImg.toByteData(format: ui.ImageByteFormat.png);
+
+      if (mounted) {
+        setState(() {
+          if (arrowBytes != null) {
+            _runnerArrowIcon =
+                BitmapDescriptor.bytes(arrowBytes.buffer.asUint8List());
+          }
+          if (badgeBytes != null) {
+            _raidBadgeIcon =
+                BitmapDescriptor.bytes(badgeBytes.buffer.asUint8List());
+          }
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _runAutoCheckIn() async {
@@ -179,7 +391,6 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
     context.go(route);
   }
 
-  // 나침반 클릭 시 3D 카메라를 45도씩 회전시키며 내 위치 중심으로 정렬
   void _rotateFieldCamera() {
     setState(() {
       _currentBearing = (_currentBearing + 45.0) % 360.0;
@@ -188,8 +399,8 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
       CameraUpdate.newCameraPosition(
         CameraPosition(
           target: _runnerPosition,
-          zoom: 18.0,
-          tilt: 60.0,
+          zoom: 17.2,
+          tilt: 45.0,
           bearing: _currentBearing,
         ),
       ),
@@ -215,16 +426,18 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
     final timeText = DateFormat('HH:mm:ss').format(_now);
 
     return Scaffold(
+      backgroundColor: const Color(0xFF1B2B22),
       body: Stack(
         children: [
-          // [배경 레이어 0] 포켓몬 GO 스타일 3D 필드 지도
+          // [배경 레이어 0] 위성 지형 텍스처 + 화이트/오렌지 도로 월드맵
           Positioned.fill(
             child: GoogleMap(
               initialCameraPosition: _initialCamera,
-              style: _pokemonGoStyle,
-              circles: _circles,
-              markers: _markers,
-              polylines: _polylines,
+              mapType: MapType.hybrid,
+              style: _forzaWorldMapStyle,
+              circles: _buildCircles(),
+              markers: _buildMarkers(),
+              polylines: _buildPolylines(),
               myLocationEnabled: false,
               myLocationButtonEnabled: false,
               zoomControlsEnabled: false,
@@ -232,34 +445,17 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
               mapToolbarEnabled: false,
               onMapCreated: (controller) {
                 _mapController = controller;
+                if (_runnerPosition != _fallbackRunnerPosition &&
+                    !_hasCenteredOnce) {
+                  _hasCenteredOnce = true;
+                  controller.animateCamera(
+                    CameraUpdate.newLatLng(_runnerPosition),
+                  );
+                }
               },
             ),
           ),
 
-          // 포켓몬 GO 상단 하늘 지평선 그라데이션 연출 (터치 통과)
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            height: 150,
-            child: IgnorePointer(
-              child: Container(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      const Color(0xFF9BE7FF).withValues(alpha: 0.72),
-                      const Color(0xFFD4F6FF).withValues(alpha: 0.25),
-                      Colors.transparent,
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-
-          // 메뉴 오픈 시 반투명 라임 오버레이
           if (_isMenuOpen)
             Positioned.fill(
               child: PointerInterceptor(
@@ -267,7 +463,7 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
                   behavior: HitTestBehavior.opaque,
                   onTap: () => setState(() => _isMenuOpen = false),
                   child: Container(
-                    color: const Color(0xFFF6FCEB).withValues(alpha: 0.78),
+                    color: Colors.black.withValues(alpha: 0.42),
                   ),
                 ),
               ),
@@ -276,46 +472,36 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
           // [UI 레이어 1] 상단 위젯들 & 하단 메뉴 버튼들
           SafeArea(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
               child: Column(
                 children: [
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       PointerInterceptor(
-                        child: _FloatingBadgeBox(
-                          child: Text(
+                        child: _GamePillFrame(
+                          child: _GameOutlineText(
                             dateText,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: Colors.black87,
-                            ),
+                            fontSize: 15.5,
                           ),
                         ),
                       ),
                       PointerInterceptor(
-                        child: _FloatingBadgeBox(
-                          child: Text(
+                        child: _GamePillFrame(
+                          child: _GameOutlineText(
                             timeText,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w800,
-                              color: Colors.black87,
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
+                            fontSize: 15.5,
+                            tabularFigures: true,
                           ),
                         ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 16),
-
+                  const SizedBox(height: 14),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      // 체크인 달력 버튼
                       PointerInterceptor(
                         child: GestureDetector(
                           behavior: HitTestBehavior.opaque,
@@ -325,153 +511,101 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
                               _showCalendarOverlay = true;
                             });
                           },
-                          child: Container(
-                            width: 56,
-                            height: 56,
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.95),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: const Color(0xFF81D4FA), width: 1.5),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.12),
-                                  blurRadius: 8,
-                                  offset: const Offset(0, 2),
-                                ),
-                              ],
+                          child: _GamePillFrame(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 8,
                             ),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(Icons.calendar_month, size: 22, color: Color(0xFF2E7D32)),
-                                const SizedBox(height: 2),
-                                Text(
+                                _MiniGreenCalendarIcon(streakText: '$streak일'),
+                                const SizedBox(width: 7),
+                                _GameOutlineText(
                                   '$streak일',
-                                  style: const TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.bold,
-                                    color: Colors.black87,
-                                  ),
+                                  fontSize: 15.5,
                                 ),
                               ],
                             ),
                           ),
                         ),
                       ),
-
-                      // 개인 러닝 티어 표시
                       if (!_isMenuOpen)
                         PointerInterceptor(
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
                             onTap: () => _navigateTo('/mypage'),
-                            child: Container(
-                              width: 118,
-                              height: 118,
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.96),
-                                shape: BoxShape.circle,
-                                border: Border.all(color: const Color(0xFF66BB6A), width: 2.5),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.14),
-                                    blurRadius: 10,
-                                    offset: const Offset(0, 3),
-                                  ),
-                                ],
-                              ),
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  const Icon(Icons.shield, size: 28, color: Color(0xFF2E7D32)),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    tier,
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w900,
-                                      color: Colors.black87,
-                                    ),
-                                  ),
-                                  Text(
-                                    authUser?.nickname ?? '러너',
-                                    style: const TextStyle(fontSize: 10, color: Colors.black54),
-                                  ),
-                                ],
-                              ),
+                            child: _GameTierRing(
+                              tier: tier,
+                              nickname: authUser?.nickname ?? '러너',
                             ),
                           ),
                         )
                       else
-                        const SizedBox(width: 118, height: 118),
-
-                      // 현재 날씨 창 + 나침반 버튼
+                        const SizedBox(width: 120, height: 120),
                       Column(
                         children: [
                           if (!_isMenuOpen)
                             PointerInterceptor(
-                              child: Container(
-                                width: 56,
-                                height: 56,
-                                decoration: BoxDecoration(
-                                  color: Colors.white.withValues(alpha: 0.95),
-                                  borderRadius: BorderRadius.circular(14),
-                                  border: Border.all(color: const Color(0xFF81D4FA), width: 1.5),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: Colors.black.withValues(alpha: 0.12),
-                                      blurRadius: 8,
-                                      offset: const Offset(0, 2),
-                                    ),
-                                  ],
+                              child: _GamePillFrame(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 8,
                                 ),
-                                child: const Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Icon(Icons.wb_sunny_rounded, size: 20, color: Colors.orange),
-                                    SizedBox(height: 2),
-                                    Text(
+                                    Icon(
+                                      Icons.wb_sunny_rounded,
+                                      size: 21,
+                                      color: Color(0xFFFFB300),
+                                    ),
+                                    SizedBox(width: 5),
+                                    _GameOutlineText(
                                       '14°C',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.bold,
-                                        color: Colors.black87,
-                                      ),
+                                      fontSize: 15.5,
                                     ),
                                   ],
                                 ),
                               ),
                             )
                           else
-                            const SizedBox(width: 56, height: 56),
+                            const SizedBox(width: 78, height: 42),
                           const SizedBox(height: 10),
-
-                          // 나침반 버튼: 누를 때마다 3D 필드를 45도씩 회전
                           PointerInterceptor(
                             child: GestureDetector(
                               behavior: HitTestBehavior.opaque,
                               onTap: _rotateFieldCamera,
                               child: Container(
-                                width: 42,
-                                height: 42,
+                                width: 46,
+                                height: 46,
+                                padding: const EdgeInsets.all(4),
                                 decoration: BoxDecoration(
-                                  color: Colors.white.withValues(alpha: 0.96),
+                                  color: const Color(0xFFC65D57),
                                   shape: BoxShape.circle,
-                                  border: Border.all(color: const Color(0xFF81D4FA), width: 1.5),
+                                  border: Border.all(
+                                      color: Colors.white, width: 2),
                                   boxShadow: [
                                     BoxShadow(
-                                      color: Colors.black.withValues(alpha: 0.14),
-                                      blurRadius: 6,
-                                      offset: const Offset(0, 2),
+                                      color:
+                                          Colors.black.withValues(alpha: 0.22),
+                                      blurRadius: 7,
+                                      offset: const Offset(0, 3),
                                     ),
                                   ],
                                 ),
-                                child: Transform.rotate(
-                                  angle: -_currentBearing * 3.14159 / 180,
-                                  child: const Icon(
-                                    Icons.explore,
-                                    size: 22,
-                                    color: Color(0xFFE53935),
+                                child: Container(
+                                  decoration: const BoxDecoration(
+                                    color: Colors.white,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Transform.rotate(
+                                    angle: -_currentBearing * 3.14159 / 180,
+                                    child: const Icon(
+                                      Icons.explore,
+                                      size: 24,
+                                      color: Color(0xFFE53935),
+                                    ),
                                   ),
                                 ),
                               ),
@@ -481,23 +615,31 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
                       ),
                     ],
                   ),
-
                   const Spacer(),
-
-                  // 하단 중앙: 노란 메인 버튼 + 방사형 3개 버튼
                   SizedBox(
-                    width: 250,
-                    height: 195,
+                    width: 300,
+                    height: 245,
                     child: Stack(
                       alignment: Alignment.bottomCenter,
                       children: [
                         if (_isMenuOpen) ...[
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: CustomPaint(
+                                painter: _MenuArcLinePainter(),
+                              ),
+                            ),
+                          ),
                           Positioned(
-                            bottom: 124,
+                            top: 22,
                             child: PointerInterceptor(
                               child: _CircleMenuAction(
-                                size: 54,
-                                color: const Color(0xFFF27D7D),
+                                size: 68,
+                                gradientColors: const [
+                                  Color(0xFF4B2B2B),
+                                  Color(0xFF28181A),
+                                ],
+                                accentColor: const Color(0xFFFF6E5A),
                                 icon: Icons.local_fire_department,
                                 label: '레이드',
                                 onTap: () => _navigateTo('/raid'),
@@ -505,12 +647,16 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
                             ),
                           ),
                           Positioned(
-                            left: 16,
-                            bottom: 58,
+                            left: 26,
+                            top: 76,
                             child: PointerInterceptor(
                               child: _CircleMenuAction(
-                                size: 54,
-                                color: const Color(0xFFB5F2C8),
+                                size: 68,
+                                gradientColors: const [
+                                  Color(0xFF4A4024),
+                                  Color(0xFF262113),
+                                ],
+                                accentColor: const Color(0xFFFFCA4B),
                                 icon: Icons.person,
                                 label: 'MY',
                                 onTap: () => _navigateTo('/mypage'),
@@ -518,12 +664,16 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
                             ),
                           ),
                           Positioned(
-                            right: 16,
-                            bottom: 58,
+                            right: 26,
+                            top: 76,
                             child: PointerInterceptor(
                               child: _CircleMenuAction(
-                                size: 54,
-                                color: const Color(0xFF64F5E8),
+                                size: 68,
+                                gradientColors: const [
+                                  Color(0xFF1F4742),
+                                  Color(0xFF102422),
+                                ],
+                                accentColor: const Color(0xFF2EE6C5),
                                 icon: Icons.directions_run,
                                 label: '러닝',
                                 onTap: () => _navigateTo('/running'),
@@ -531,7 +681,6 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
                             ),
                           ),
                         ],
-
                         PointerInterceptor(
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
@@ -541,15 +690,31 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
                               });
                             },
                             child: Container(
-                              width: 100,
-                              height: 100,
+                              width: 96,
+                              height: 96,
                               decoration: BoxDecoration(
-                                color: const Color(0xFFE6EE9C),
+                                gradient: const LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    Color(0xFF3A434A),
+                                    Color(0xFF1B2024),
+                                  ],
+                                ),
                                 shape: BoxShape.circle,
-                                border: Border.all(color: Colors.white, width: 3.5),
+                                border: Border.all(
+                                  color: const Color(0xFFFF8A3D),
+                                  width: 2.6,
+                                ),
                                 boxShadow: [
                                   BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.18),
+                                    color: const Color(0xFFFF7A2F)
+                                        .withValues(alpha: 0.28),
+                                    blurRadius: 14,
+                                    spreadRadius: 1,
+                                  ),
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.45),
                                     blurRadius: 12,
                                     offset: const Offset(0, 4),
                                   ),
@@ -557,8 +722,10 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
                               ),
                               child: Icon(
                                 _isMenuOpen ? Icons.close : Icons.menu,
-                                size: 36,
-                                color: const Color(0xFF333333),
+                                size: 34,
+                                color: _isMenuOpen
+                                    ? Colors.white
+                                    : const Color(0xFFFF9E44),
                               ),
                             ),
                           ),
@@ -572,91 +739,192 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
             ),
           ),
 
-          // [오버레이 레이어 2] 자동출석 달력
+          // [오버레이 레이어 2] 자동출석 달력 (다크/골드 테마 + 큼직한 원형 셀)
           if (_showCalendarOverlay)
             Positioned.fill(
               child: PointerInterceptor(
                 child: Container(
-                  color: Colors.black.withValues(alpha: 0.25),
-                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+                  color: Colors.black.withValues(alpha: 0.58),
                   child: SafeArea(
-                    child: Column(
-                      children: [
-                        const Spacer(flex: 1),
-                        SizedBox(
-                          height: 360,
-                          child: Stack(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 6,
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Stack(
                             clipBehavior: Clip.none,
                             children: [
                               Container(
-                                margin: const EdgeInsets.only(top: 14, right: 14),
-                                padding: const EdgeInsets.all(20),
+                                margin:
+                                    const EdgeInsets.only(top: 10, right: 8),
+                                padding:
+                                    const EdgeInsets.fromLTRB(10, 10, 10, 10),
                                 decoration: BoxDecoration(
-                                  color: const Color(0xFFDDF5B8),
-                                  borderRadius: BorderRadius.circular(18),
+                                  gradient: const LinearGradient(
+                                    begin: Alignment.topLeft,
+                                    end: Alignment.bottomRight,
+                                    colors: [
+                                      Color(0xFF1A241E),
+                                      Color(0xFF121815),
+                                    ],
+                                  ),
+                                  borderRadius: BorderRadius.circular(22),
+                                  border: Border.all(
+                                    color: const Color(0xFFC99A42)
+                                        .withValues(alpha: 0.78),
+                                    width: 2,
+                                  ),
                                   boxShadow: [
                                     BoxShadow(
-                                      color: Colors.black.withValues(alpha: 0.14),
-                                      blurRadius: 14,
-                                      offset: const Offset(0, 4),
+                                      color: Colors.black
+                                          .withValues(alpha: 0.45),
+                                      blurRadius: 18,
+                                      offset: const Offset(0, 8),
                                     ),
                                   ],
                                 ),
                                 child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
                                   children: [
-                                    Row(
-                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 22),
+                                      child: Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.spaceBetween,
+                                        children: [
+                                          Text(
+                                            '${_now.year}년 ${_now.month}월 출석부',
+                                            style: const TextStyle(
+                                              fontSize: 16.5,
+                                              fontWeight: FontWeight.w900,
+                                              color: Color(0xFFF6E7C1),
+                                              letterSpacing: 0.2,
+                                            ),
+                                          ),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 9,
+                                              vertical: 3.5,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              gradient: const LinearGradient(
+                                                colors: [
+                                                  Color(0xFF3A2914),
+                                                  Color(0xFF23190D),
+                                                ],
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(14),
+                                              border: Border.all(
+                                                color: const Color(0xFFFFB74D),
+                                                width: 1.3,
+                                              ),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                const Icon(
+                                                  Icons
+                                                      .local_fire_department_rounded,
+                                                  size: 13.5,
+                                                  color: Color(0xFFFF9E44),
+                                                ),
+                                                const SizedBox(width: 3),
+                                                Text(
+                                                  '연속 $streak일째',
+                                                  style: const TextStyle(
+                                                    color: Color(0xFFFFE082),
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w800,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    const Row(
                                       children: [
-                                        Text(
-                                          '${_now.year}년 ${_now.month}월 출석부',
-                                          style: const TextStyle(
-                                            fontSize: 17,
-                                            fontWeight: FontWeight.w900,
-                                            color: Color(0xFF2D4214),
+                                        _WeekdayLabel('일', isSunday: true),
+                                        _WeekdayLabel('월'),
+                                        _WeekdayLabel('화'),
+                                        _WeekdayLabel('수'),
+                                        _WeekdayLabel('목'),
+                                        _WeekdayLabel('금'),
+                                        _WeekdayLabel('토', isSaturday: true),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 4),
+                                    _MiniAttendanceCalendar(
+                                      year: _now.year,
+                                      month: _now.month,
+                                      today: _now.day,
+                                      streak: streak,
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 7,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFF1E2923),
+                                              borderRadius:
+                                                  BorderRadius.circular(14),
+                                              border: Border.all(
+                                                color: const Color(0xFFC99A42)
+                                                    .withValues(alpha: 0.45),
+                                              ),
+                                            ),
+                                            child: Text(
+                                              '${authUser?.nickname ?? '러너'}님, 오늘 자동 출석이 완료되었습니다!',
+                                              textAlign: TextAlign.center,
+                                              style: const TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: Color(0xFFF3E5AB),
+                                              ),
+                                            ),
                                           ),
                                         ),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 4,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xFF4A6B22),
-                                            borderRadius: BorderRadius.circular(12),
-                                          ),
-                                          child: Text(
-                                            '연속 $streak일째',
-                                            style: const TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 12,
-                                              fontWeight: FontWeight.bold,
+                                        const SizedBox(width: 8),
+                                        GestureDetector(
+                                          behavior: HitTestBehavior.opaque,
+                                          onTap: () => _navigateTo('/running'),
+                                          child: Container(
+                                            width: 34,
+                                            height: 34,
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFF233029),
+                                              shape: BoxShape.circle,
+                                              border: Border.all(
+                                                color: const Color(0xFFFFCA28)
+                                                    .withValues(alpha: 0.7),
+                                                width: 1.5,
+                                              ),
+                                            ),
+                                            child: const Icon(
+                                              Icons.explore,
+                                              size: 17,
+                                              color: Color(0xFFFFE082),
                                             ),
                                           ),
                                         ),
                                       ],
                                     ),
-                                    const SizedBox(height: 16),
-                                    Expanded(
-                                      child: _MiniAttendanceCalendar(
-                                        today: _now.day,
-                                        streak: streak,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      '${authUser?.nickname ?? '러너'}님, 오늘 자동 출석이 완료되었습니다!',
-                                      textAlign: TextAlign.center,
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
-                                        color: Color(0xFF3E5C1B),
-                                      ),
-                                    ),
                                   ],
                                 ),
                               ),
-
                               Positioned(
                                 right: 0,
                                 top: 0,
@@ -666,70 +934,85 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
                                     setState(() => _showCalendarOverlay = false);
                                   },
                                   child: Container(
-                                    width: 36,
-                                    height: 36,
+                                    width: 34,
+                                    height: 34,
                                     decoration: BoxDecoration(
-                                      color: const Color(0xFF7CE8A6),
+                                      gradient: const LinearGradient(
+                                        begin: Alignment.topLeft,
+                                        end: Alignment.bottomRight,
+                                        colors: [
+                                          Color(0xFF2C3832),
+                                          Color(0xFF18201C),
+                                        ],
+                                      ),
                                       shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: const Color(0xFFFFB74D),
+                                        width: 1.8,
+                                      ),
                                       boxShadow: [
                                         BoxShadow(
-                                          color: Colors.black.withValues(alpha: 0.15),
-                                          blurRadius: 4,
-                                          offset: const Offset(0, 2),
+                                          color: Colors.black
+                                              .withValues(alpha: 0.35),
+                                          blurRadius: 6,
+                                          offset: const Offset(0, 3),
                                         ),
                                       ],
                                     ),
-                                    child: const Icon(Icons.close, size: 20, color: Colors.black87),
-                                  ),
-                                ),
-                              ),
-
-                              Positioned(
-                                right: 18,
-                                top: 50,
-                                child: GestureDetector(
-                                  behavior: HitTestBehavior.opaque,
-                                  onTap: () => _navigateTo('/running'),
-                                  child: Container(
-                                    width: 38,
-                                    height: 38,
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFFC5D1B0),
-                                      shape: BoxShape.circle,
-                                      border: Border.all(color: Colors.white, width: 1.5),
-                                    ),
                                     child: const Icon(
-                                      Icons.explore,
-                                      size: 20,
-                                      color: Color(0xFF2D4214),
+                                      Icons.close,
+                                      size: 18,
+                                      color: Color(0xFFFFE082),
                                     ),
                                   ),
                                 ),
                               ),
                             ],
                           ),
-                        ),
-                        const Spacer(flex: 2),
-                        GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () {
-                            setState(() {
-                              _showCalendarOverlay = false;
-                              _isMenuOpen = true;
-                            });
-                          },
-                          child: Container(
-                            width: 90,
-                            height: 90,
-                            decoration: const BoxDecoration(
-                              color: Color(0xFFE6EE9C),
-                              shape: BoxShape.circle,
+                          const SizedBox(height: 8),
+                          GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              setState(() {
+                                _showCalendarOverlay = false;
+                                _isMenuOpen = true;
+                              });
+                            },
+                            child: Container(
+                              width: 54,
+                              height: 54,
+                              decoration: BoxDecoration(
+                                gradient: const LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    Color(0xFF3A434A),
+                                    Color(0xFF1B2024),
+                                  ],
+                                ),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: const Color(0xFFFF8A3D),
+                                  width: 2.3,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: const Color(0xFFFF7A2F)
+                                        .withValues(alpha: 0.28),
+                                    blurRadius: 12,
+                                    offset: const Offset(0, 4),
+                                  ),
+                                ],
+                              ),
+                              child: const Icon(
+                                Icons.menu,
+                                size: 22,
+                                color: Color(0xFFFF9E44),
+                              ),
                             ),
-                            child: const Icon(Icons.menu, size: 32, color: Color(0xFF333333)),
                           ),
-                        ),
-                        const SizedBox(height: 12),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -741,23 +1024,111 @@ class _HomeWelcomeScreenState extends ConsumerState<HomeWelcomeScreen> {
   }
 }
 
-class _FloatingBadgeBox extends StatelessWidget {
+class _MenuArcLinePainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    const double arcCenterX = 150.0;
+    const double arcCenterY = 122.0;
+    const double radius = 66.0;
+
+    final rect = Rect.fromCircle(
+      center: const Offset(arcCenterX, arcCenterY),
+      radius: radius,
+    );
+
+    final paint = Paint()
+      ..color = const Color(0xFFD97B43).withValues(alpha: 0.85)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.round;
+
+    canvas.drawArc(rect, math.pi * 1.12, math.pi * 0.76, false, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+class _GameOutlineText extends StatelessWidget {
+  final String text;
+  final double fontSize;
+  final double strokeWidth;
+  final bool tabularFigures;
+
+  const _GameOutlineText(
+    this.text, {
+    required this.fontSize,
+    this.strokeWidth = 3.2,
+    this.tabularFigures = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final style = TextStyle(
+      fontSize: fontSize,
+      fontWeight: FontWeight.w900,
+      letterSpacing: 0.2,
+      height: 1.1,
+      fontFeatures: tabularFigures ? const [FontFeature.tabularFigures()] : null,
+    );
+
+    return Stack(
+      children: [
+        Text(
+          text,
+          style: style.copyWith(
+            foreground: Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = strokeWidth
+              ..strokeJoin = StrokeJoin.round
+              ..color = const Color(0xFF283544),
+            shadows: const [
+              Shadow(
+                color: Color(0x55000000),
+                offset: Offset(0, 1.5),
+                blurRadius: 2,
+              ),
+            ],
+          ),
+        ),
+        Text(
+          text,
+          style: style.copyWith(color: Colors.white),
+        ),
+      ],
+    );
+  }
+}
+
+class _GamePillFrame extends StatelessWidget {
   final Widget child;
-  const _FloatingBadgeBox({required this.child});
+  final EdgeInsetsGeometry padding;
+
+  const _GamePillFrame({
+    required this.child,
+    this.padding = const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+  });
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      padding: padding,
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.95),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF81D4FA), width: 1.5),
+        gradient: const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Color(0xFFFFFFFF),
+            Color(0xFFE7EFF6),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFF546E7A), width: 1.6),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.1),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
+            color: Colors.black.withValues(alpha: 0.22),
+            blurRadius: 7,
+            offset: const Offset(0, 3),
           ),
         ],
       ),
@@ -766,16 +1137,118 @@ class _FloatingBadgeBox extends StatelessWidget {
   }
 }
 
+class _MiniGreenCalendarIcon extends StatelessWidget {
+  final String streakText;
+  const _MiniGreenCalendarIcon({required this.streakText});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 24,
+      height: 24,
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: const Color(0xFF2E7D32), width: 1.6),
+      ),
+      child: Column(
+        children: [
+          Container(
+            height: 6,
+            decoration: const BoxDecoration(
+              color: Color(0xFF43A047),
+              borderRadius: BorderRadius.vertical(top: Radius.circular(4)),
+            ),
+          ),
+          Expanded(
+            child: Center(
+              child: Text(
+                streakText,
+                style: const TextStyle(
+                  fontSize: 8,
+                  fontWeight: FontWeight.w900,
+                  color: Color(0xFF1B5E20),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _GameTierRing extends StatelessWidget {
+  final String tier;
+  final String nickname;
+
+  const _GameTierRing({
+    required this.tier,
+    required this.nickname,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 120,
+      height: 120,
+      padding: const EdgeInsets.all(5),
+      decoration: BoxDecoration(
+        color: const Color(0xFF2E7D32),
+        shape: BoxShape.circle,
+        border: Border.all(color: Colors.white, width: 2.5),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.25),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Container(
+        decoration: BoxDecoration(
+          color: Colors.white,
+          shape: BoxShape.circle,
+          border: Border.all(color: const Color(0xFF43A047), width: 3),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.shield, size: 28, color: Color(0xFF78909C)),
+            const SizedBox(height: 3),
+            _GameOutlineText(
+              tier,
+              fontSize: 13,
+              strokeWidth: 2.6,
+            ),
+            const SizedBox(height: 2),
+            Text(
+              nickname,
+              style: const TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                color: Colors.black54,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _CircleMenuAction extends StatelessWidget {
   final double size;
-  final Color color;
+  final List<Color> gradientColors;
+  final Color accentColor;
   final IconData icon;
   final String label;
   final VoidCallback onTap;
 
   const _CircleMenuAction({
     required this.size,
-    required this.color,
+    required this.gradientColors,
+    required this.accentColor,
     required this.icon,
     required this.label,
     required this.onTap,
@@ -790,13 +1263,22 @@ class _CircleMenuAction extends StatelessWidget {
         width: size,
         height: size,
         decoration: BoxDecoration(
-          color: color,
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: gradientColors,
+          ),
           shape: BoxShape.circle,
-          border: Border.all(color: Colors.white, width: 2.5),
+          border: Border.all(color: accentColor, width: 2.2),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withValues(alpha: 0.18),
-              blurRadius: 6,
+              color: accentColor.withValues(alpha: 0.25),
+              blurRadius: 10,
+              spreadRadius: 1,
+            ),
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.35),
+              blurRadius: 8,
               offset: const Offset(0, 3),
             ),
           ],
@@ -804,13 +1286,14 @@ class _CircleMenuAction extends StatelessWidget {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 20, color: Colors.black87),
+            Icon(icon, size: 22, color: accentColor),
+            const SizedBox(height: 2),
             Text(
               label,
               style: const TextStyle(
-                fontSize: 9,
+                fontSize: 10.5,
                 fontWeight: FontWeight.w800,
-                color: Colors.black87,
+                color: Colors.white,
               ),
             ),
           ],
@@ -820,50 +1303,200 @@ class _CircleMenuAction extends StatelessWidget {
   }
 }
 
+class _WeekdayLabel extends StatelessWidget {
+  final String label;
+  final bool isSunday;
+  final bool isSaturday;
+
+  const _WeekdayLabel(
+    this.label, {
+    this.isSunday = false,
+    this.isSaturday = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final color = isSunday
+        ? const Color(0xFFE57373)
+        : isSaturday
+            ? const Color(0xFF64B5F6)
+            : const Color(0xFFC7B994);
+
+    return Expanded(
+      child: Center(
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w800,
+            color: color,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _MiniAttendanceCalendar extends StatelessWidget {
+  final int year;
+  final int month;
   final int today;
   final int streak;
 
   const _MiniAttendanceCalendar({
+    required this.year,
+    required this.month,
     required this.today,
     required this.streak,
   });
 
   @override
   Widget build(BuildContext context) {
-    final now = DateTime.now();
-    final daysInMonth = DateUtils.getDaysInMonth(now.year, now.month);
+    final daysInMonth = DateUtils.getDaysInMonth(year, month);
+    final firstWeekdayOffset = DateTime(year, month, 1).weekday % 7;
     final startStreakDay = (today - streak + 1).clamp(1, today);
+    final rowCount = ((firstWeekdayOffset + daysInMonth) / 7).ceil();
 
-    return GridView.builder(
-      physics: const NeverScrollableScrollPhysics(),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 7,
-        mainAxisSpacing: 6,
-        crossAxisSpacing: 6,
-      ),
-      itemCount: daysInMonth,
-      itemBuilder: (context, index) {
-        final day = index + 1;
-        final isChecked = day >= startStreakDay && day <= today;
-        final isToday = day == today;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const double crossSpacing = 0.5;
+        const double mainSpacing = 4.0;
+        final double slotWidth = (constraints.maxWidth - crossSpacing * 6) / 7;
+        // image_6870fd.jpg에서 조금만 더 키운 비율 (1.0, 상한 68.0)
+        final double circleSize = (slotWidth * 1.0).clamp(40.0, 68.0);
 
-        return Container(
-          decoration: BoxDecoration(
-            color: isChecked ? const Color(0xFF4A6B22) : Colors.white.withValues(alpha: 0.65),
-            shape: BoxShape.circle,
-            border: isToday ? Border.all(color: Colors.deepOrange, width: 2) : null,
+        return GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 7,
+            mainAxisSpacing: mainSpacing,
+            crossAxisSpacing: crossSpacing,
+            childAspectRatio: 1.0,
           ),
-          child: Center(
-            child: Text(
-              '$day',
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: isChecked ? FontWeight.bold : FontWeight.normal,
-                color: isChecked ? Colors.white : Colors.black87,
+          itemCount: rowCount * 7,
+          itemBuilder: (context, index) {
+            final day = index - firstWeekdayOffset + 1;
+            if (day < 1 || day > daysInMonth) {
+              return const SizedBox.shrink();
+            }
+
+            final isChecked = day >= startStreakDay && day <= today;
+            final isToday = day == today;
+            final isMissedPastDay = day < startStreakDay && day < today;
+
+            Color fillColor;
+            Color borderColor;
+            double borderWidth;
+            Color textColor;
+
+            if (isChecked) {
+              fillColor = const Color(0xFF1D472E);
+              borderColor =
+                  isToday ? const Color(0xFFFFA726) : const Color(0xFFD4A44A);
+              borderWidth = isToday ? 2.4 : 2.0;
+              textColor =
+                  isToday ? const Color(0xFFFFE082) : const Color(0xFFF7FAF6);
+            } else if (isMissedPastDay) {
+              // 다크 버건디 + 코랄 레드 테두리
+              fillColor = const Color(0xFF2B1A1D);
+              borderColor = const Color(0xFFB85450);
+              borderWidth = 1.9;
+              textColor = const Color(0xFFECA8A4);
+            } else {
+              // 아직 출석기간이 아닌 다음 날짜: 다크 슬레이트 원형
+              fillColor = const Color(0xFF202A24);
+              borderColor = const Color(0xFF3E4F45);
+              borderWidth = 1.25;
+              textColor = const Color(0xFFB2C2B8);
+            }
+
+            return Center(
+              child: SizedBox(
+                width: circleSize,
+                height: circleSize,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.center,
+                  children: [
+                    Container(
+                      width: circleSize,
+                      height: circleSize,
+                      decoration: BoxDecoration(
+                        color: fillColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: borderColor,
+                          width: borderWidth,
+                        ),
+                        boxShadow: isChecked
+                            ? [
+                                BoxShadow(
+                                  color: (isToday
+                                          ? const Color(0xFFFF9800)
+                                          : const Color(0xFFD4A44A))
+                                      .withValues(alpha: isToday ? 0.42 : 0.24),
+                                  blurRadius: isToday ? 9 : 5,
+                                  spreadRadius: isToday ? 1 : 0,
+                                ),
+                              ]
+                            : null,
+                      ),
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          Text(
+                            '$day',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: isChecked || isMissedPastDay
+                                  ? FontWeight.w800
+                                  : FontWeight.w700,
+                              color: textColor,
+                            ),
+                          ),
+                          if (isChecked)
+                            Positioned(
+                              bottom: 5,
+                              child: Container(
+                                width: 4.5,
+                                height: 4.5,
+                                decoration: const BoxDecoration(
+                                  color: Color(0xFFFFD54F),
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (isToday)
+                      Positioned(
+                        right: -1,
+                        top: -1,
+                        child: Container(
+                          width: 17,
+                          height: 17,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF2C2111),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: const Color(0xFFFFCA28),
+                              width: 1.2,
+                            ),
+                          ),
+                          child: const Icon(
+                            Icons.star_rounded,
+                            size: 11,
+                            color: Color(0xFFFFCA28),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );
